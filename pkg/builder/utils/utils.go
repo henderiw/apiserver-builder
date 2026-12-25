@@ -45,81 +45,89 @@ func SelectableFields(obj *metav1.ObjectMeta) fields.Set {
 	return generic.ObjectMetaFieldsSet(obj, true)
 }
 
-// ParseFieldSelector parses client-provided fields.Selector into a storerFilter
+// ParseFieldSelector converts a client-provided field selector, combined with the
+// namespace of the request, into a resource.Filter.
+//
+// Only equality on metadata.name and metadata.namespace is supported. All
+// constraints are ANDed. The returned filter is never nil when err is nil; without
+// any constraint it selects every object.
 func ParseFieldSelector(ctx context.Context, fieldSelector fields.Selector) (resource.Filter, error) {
-	var filter *storerFilter
-	// add the namespace to the list
-	namespace, ok := genericapirequest.NamespaceFrom(ctx)
+	filter := &storerFilter{}
+
+	if namespace, ok := genericapirequest.NamespaceFrom(ctx); ok && namespace != "" {
+		filter.requireNamespace(namespace)
+	}
 	if fieldSelector == nil {
-		if ok {
-			return &storerFilter{namespace: namespace}, nil
-		}
 		return filter, nil
 	}
 
-	requirements := fieldSelector.Requirements()
-	for _, requirement := range requirements {
-		filter = &storerFilter{}
+	for _, requirement := range fieldSelector.Requirements() {
 		switch requirement.Operator {
-		case selection.Equals, selection.DoesNotExist:
+		case selection.Equals, selection.DoubleEquals:
 			if requirement.Value == "" {
-				return filter, apierrors.NewBadRequest(fmt.Sprintf("unsupported fieldSelector value %q for field %q with operator %q", requirement.Value, requirement.Field, requirement.Operator))
+				return nil, apierrors.NewBadRequest(fmt.Sprintf("unsupported fieldSelector value %q for field %q with operator %q", requirement.Value, requirement.Field, requirement.Operator))
 			}
 		default:
-			return filter, apierrors.NewBadRequest(fmt.Sprintf("unsupported fieldSelector operator %q for field %q", requirement.Operator, requirement.Field))
+			return nil, apierrors.NewBadRequest(fmt.Sprintf("unsupported fieldSelector operator %q for field %q", requirement.Operator, requirement.Field))
 		}
 
 		switch requirement.Field {
 		case "metadata.name":
-			filter.name = requirement.Value
+			filter.requireName(requirement.Value)
 		case "metadata.namespace":
-			filter.namespace = requirement.Value
+			filter.requireNamespace(requirement.Value)
 		default:
-			return filter, apierrors.NewBadRequest(fmt.Sprintf("unknown fieldSelector field %q", requirement.Field))
-		}
-	}
-	// add namespace to the filter selector if specified
-	if ok {
-		if filter != nil {
-			filter.namespace = namespace
-		} else {
-			filter = &storerFilter{namespace: namespace}
+			return nil, apierrors.NewBadRequest(fmt.Sprintf("unknown fieldSelector field %q", requirement.Field))
 		}
 	}
 
 	return filter, nil
 }
 
-// Filter
+// storerFilter selects objects on name and namespace. An empty value matches everything.
 type storerFilter struct {
-	// Name filters by the name of the objects
+	// name filters by the name of the objects
 	name string
 
-	// Namespace filters by the namespace of the objects
+	// namespace filters by the namespace of the objects
 	namespace string
+
+	// matchNone is set when the constraints contradict each other, e.g. a request
+	// in namespace "a" with the field selector metadata.namespace=b
+	matchNone bool
 }
 
+func (r *storerFilter) requireName(name string) {
+	if r.name != "" && r.name != name {
+		r.matchNone = true
+	}
+	r.name = name
+}
+
+func (r *storerFilter) requireNamespace(namespace string) {
+	if r.namespace != "" && r.namespace != namespace {
+		r.matchNone = true
+	}
+	r.namespace = namespace
+}
+
+// Filter reports whether obj must be EXCLUDED from the result: true drops the
+// object, false keeps it. Objects without object metadata are always excluded.
 func (r *storerFilter) Filter(ctx context.Context, obj runtime.Object) bool {
-	f := false // this is the result of the previous filtering
+	if r.matchNone {
+		return true
+	}
 	accessor, err := meta.Accessor(obj)
 	if err != nil {
-		return f
+		return true
 	}
-	if r.name != "" {
-		if accessor.GetName() == r.name {
-			f = false
-		} else {
-			f = true
-		}
+	if r.name != "" && accessor.GetName() != r.name {
+		return true
 	}
-	if r.namespace != "" {
-		if accessor.GetNamespace() == r.namespace {
-			f = false
-		} else {
-			f = true
-		}
+	if r.namespace != "" && accessor.GetNamespace() != r.namespace {
+		return true
 	}
-	return f
+	return false
 }
 
 func UpdateResourceVersionAndGeneration(obj, old runtime.Object) error {
