@@ -19,6 +19,9 @@ type ServerOptions struct {
 
 	StdOut io.Writer
 	StdErr io.Writer
+
+	// errs are reported by Validate; see AddError
+	errs []error
 }
 
 // NewServerOptions returns a new ServerOptions
@@ -44,9 +47,17 @@ func (o *ServerOptions) Complete() error {
 	return nil
 }
 
+// AddError records an error that makes Validate fail. ServerOptionsFns cannot return
+// an error, so they use this to prevent the server from starting.
+func (o *ServerOptions) AddError(err error) {
+	if err != nil {
+		o.errs = append(o.errs, err)
+	}
+}
+
 // Validate validates ServerOptions
 func (o ServerOptions) Validate(args []string) error {
-	errors := []error{}
+	errors := append([]error{}, o.errs...)
 	errors = append(errors, o.RecommendedOptions.Validate()...)
 	return utilerrors.NewAggregate(errors)
 }
